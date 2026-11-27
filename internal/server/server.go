@@ -88,6 +88,11 @@ func RunJanitors(ctx context.Context, store *db.Store, limiter *ratelimit.Limite
 			} else if removed > 0 {
 				log.Printf("removed %d expired request logs", removed)
 			}
+			cleanupCtx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+			if _, err := store.CleanupUnsupportedModels(cleanupCtx); err != nil {
+				log.Printf("unsupported model cleanup: %v", err)
+			}
+			cancel()
 		case <-limiterTicker.C:
 			limiter.Cleanup(time.Hour)
 		}

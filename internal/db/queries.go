@@ -32,6 +32,33 @@ func (e *NoAvailableTokensError) Unwrap() error {
 	return ErrNoAvailableTokens
 }
 
+// ModelUnsupportedError means every usable account has recently been refused
+// this model by upstream.
+type ModelUnsupportedError struct {
+	Model string
+}
+
+func (e *ModelUnsupportedError) Error() string {
+	return fmt.Sprintf("no token account supports model %q", e.Model)
+}
+
+func (e *ModelUnsupportedError) Unwrap() error {
+	return ErrNoAvailableTokens
+}
+
+// unsupportedModel matches accounts that upstream refused the model ($1) for
+// within the last hour, unless the plan has since changed. An unknown plan on
+// either side counts as unchanged: a newly donated token starts with no
+// plan_type, and the 400 doesn't report one. The hour means a refusal gets
+// retried now and then; failing over costs one round trip.
+const unsupportedModel = `
+	EXISTS (
+		SELECT 1 FROM account_unsupported_models u
+		WHERE u.account_id = t.account_id AND u.model = $1
+			AND (u.plan_type IS NULL OR t.plan_type IS NULL OR u.plan_type = t.plan_type)
+			AND u.detected_at > now() - interval '1 hour'
+	)`
+
 type APIKey struct {
 	ID            string     `json:"id"`
 	Username      string     `json:"username"`
@@ -354,7 +381,7 @@ func (s *Store) UpsertToken(ctx context.Context, token Token) (TokenSummary, err
 	return summary, nil
 }
 
-func (s *Store) SelectToken(ctx context.Context) (Token, error) {
+func (s *Store) SelectToken(ctx context.Context, model string) (Token, error) {
 	// An account out of quota still gets one request every 5 minutes, because a
 	// plan upgrade can lift the limit long before limited_until. Upstream
 	// rejecting it costs one round trip, then the caller fails over to the next
@@ -369,6 +396,7 @@ func (s *Store) SelectToken(ctx context.Context) (Token, error) {
 						AND (limited.limit_reason IS DISTINCT FROM 'usage_limit_reached'
 							OR limited.last_used_at > now() - interval '5 minutes')
 				)
+				AND NOT `+unsupportedModel+`
 			ORDER BY last_used_at ASC NULLS FIRST, created_at ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -377,19 +405,51 @@ func (s *Store) SelectToken(ctx context.Context) (Token, error) {
 		WHERE id = (SELECT id FROM selected)
 		RETURNING id::text, label, account_id, access_token_ciphertext,
 			refresh_token_ciphertext, access_token_expires_at
-	`)
+	`, model)
 	if !errors.Is(err, ErrNoAvailableTokens) {
 		return token, err
 	}
 
 	var retryAt *time.Time
+	var unsupported bool
 	if retryErr := s.pool.QueryRow(ctx, `
-		SELECT min(limited_until) FROM tokens
-		WHERE enabled = true AND healthy = true AND limited_until > now()
-	`).Scan(&retryAt); retryErr != nil {
+		SELECT
+			min(limited_until) FILTER (WHERE limited_until > now() AND NOT `+unsupportedModel+`),
+			count(*) > 0 AND bool_and(`+unsupportedModel+`)
+		FROM tokens t
+		WHERE enabled = true AND healthy = true
+	`, model).Scan(&retryAt, &unsupported); retryErr != nil {
 		return Token{}, fmt.Errorf("find next available token: %w", retryErr)
 	}
+	if unsupported {
+		return Token{}, &ModelUnsupportedError{Model: model}
+	}
 	return Token{}, &NoAvailableTokensError{RetryAt: retryAt}
+}
+
+// MarkModelUnsupported records that upstream refused model for this token's
+// account, so SelectToken skips the account for that model.
+func (s *Store) MarkModelUnsupported(ctx context.Context, tokenID, model string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO account_unsupported_models (account_id, model, plan_type, detected_at)
+		SELECT account_id, $2, plan_type, now() FROM tokens WHERE id = $1
+		ON CONFLICT (account_id, model) DO UPDATE SET
+			plan_type = COALESCE(EXCLUDED.plan_type, account_unsupported_models.plan_type),
+			detected_at = EXCLUDED.detected_at
+	`, tokenID, model)
+	if err != nil {
+		return fmt.Errorf("mark model unsupported: %w", err)
+	}
+	return nil
+}
+
+// CleanupUnsupportedModels deletes refusals SelectToken no longer counts.
+func (s *Store) CleanupUnsupportedModels(ctx context.Context) (int64, error) {
+	result, err := s.pool.Exec(ctx, `DELETE FROM account_unsupported_models WHERE detected_at <= now() - interval '1 hour'`)
+	if err != nil {
+		return 0, fmt.Errorf("cleanup unsupported models: %w", err)
+	}
+	return result.RowsAffected(), nil
 }
 
 func (s *Store) GetToken(ctx context.Context, id string) (Token, error) {

@@ -29,9 +29,10 @@ type Handler struct {
 }
 
 type tokenPool interface {
-	Borrow(context.Context) (db.Token, error)
+	Borrow(ctx context.Context, model string) (db.Token, error)
 	Reauthenticate(context.Context, db.Token) (db.Token, error)
 	ReportAuthFailure(context.Context, string, string)
+	ReportUnsupportedModel(ctx context.Context, tokenID, model string) error
 	ReportUsage(context.Context, string, int, http.Header) error
 	ReportRateLimit(context.Context, string, http.Header, []byte) (time.Time, error)
 }
@@ -112,6 +113,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	token, upstreamResponse, err := h.callUpstream(r.Context(), patchedBody, metadata)
 	if err != nil {
+		var unsupported *db.ModelUnsupportedError
+		if errors.As(err, &unsupported) {
+			writeModelUnsupported(w, unsupported.Model)
+			record.StatusCode = http.StatusBadRequest
+			record.ErrorMessage = err.Error()
+			h.record(started, record)
+			return
+		}
 		var unavailable *db.NoAvailableTokensError
 		if errors.As(err, &unavailable) {
 			status := http.StatusServiceUnavailable
@@ -210,23 +219,43 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.record(started, record)
 }
 
+// failedAttempt is an upstream refusal kept in case no other token does better.
+type failedAttempt struct {
+	token    db.Token
+	response *http.Response
+}
+
 func (h *Handler) callUpstream(ctx context.Context, body []byte, metadata RequestMetadata) (db.Token, *http.Response, error) {
 	var lastToken db.Token
-	var lastRateLimit *http.Response
+	var rateLimited, unsupported *failedAttempt
+	// fallback picks the refusal to hand back once the pool has nothing
+	// better. A rate limit beats an unsupported model because the client can
+	// wait one out, and that includes an account the pool already knows is
+	// out of quota (poolErr carries its RetryAt).
+	fallback := func(poolErr error) *failedAttempt {
+		if rateLimited != nil {
+			return rateLimited
+		}
+		var limited *db.NoAvailableTokensError
+		if errors.As(poolErr, &limited) && limited.RetryAt != nil {
+			return nil
+		}
+		return unsupported
+	}
 	attempted := make(map[string]bool)
 	for {
-		token, err := h.tokens.Borrow(ctx)
+		token, err := h.tokens.Borrow(ctx, metadata.Model)
 		if err != nil {
-			if lastRateLimit != nil && errors.Is(err, db.ErrNoAvailableTokens) {
-				return lastToken, lastRateLimit, nil
+			if failed := fallback(err); failed != nil && errors.Is(err, db.ErrNoAvailableTokens) {
+				return failed.token, failed.response, nil
 			}
 			return lastToken, nil, err
 		}
 		if attempted[token.ID] {
 			// Tokens that failed auth stay in the pool until they hit the
 			// failure threshold, so the pool can hand one back to us.
-			if lastRateLimit != nil {
-				return lastToken, lastRateLimit, nil
+			if failed := fallback(nil); failed != nil {
+				return failed.token, failed.response, nil
 			}
 			return lastToken, nil, &db.NoAvailableTokensError{}
 		}
@@ -267,8 +296,25 @@ func (h *Handler) callUpstream(ctx context.Context, body []byte, metadata Reques
 			if response.Header.Get("Retry-After") == "" {
 				response.Header.Set("Retry-After", retryAfterSeconds(limitedUntil))
 			}
-			lastRateLimit = response
+			rateLimited = &failedAttempt{token: token, response: response}
 			continue
+		}
+		if response.StatusCode == http.StatusBadRequest {
+			responseBody, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if readErr != nil {
+				return token, nil, fmt.Errorf("read upstream bad request: %w", readErr)
+			}
+			response.Body = io.NopCloser(bytes.NewReader(responseBody))
+			if isModelUnsupported(responseBody) {
+				if err := h.tokens.ReportUnsupportedModel(ctx, token.ID, metadata.Model); err != nil {
+					log.Printf("record unsupported model: %v", err)
+					return token, response, nil
+				}
+				log.Printf("token %q can't serve model %q, skipping its account for that model", token.Label, metadata.Model)
+				unsupported = &failedAttempt{token: token, response: response}
+				continue
+			}
 		}
 
 		if !isAuthFailure(response.StatusCode) {
@@ -305,6 +351,17 @@ func (h *Handler) send(ctx context.Context, token db.Token, body []byte, metadat
 
 func isAuthFailure(status int) bool {
 	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
+// isModelUnsupported reports whether an upstream 400 says the account's plan
+// doesn't include the requested model, e.g. gpt-5.6-sol on a free account.
+func isModelUnsupported(body []byte) bool {
+	var response struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &response) == nil && response.Error.Code == "model_not_found"
 }
 
 func retryAfterSeconds(retryAt time.Time) string {
@@ -390,14 +447,23 @@ func blockedResponseHeader(key string) bool {
 	}
 }
 
+// writeModelUnsupported answers for every account at once, with the same
+// error code upstream uses, so clients that branch on it see one shape.
+func writeModelUnsupported(w http.ResponseWriter, model string) {
+	writeErrorBody(w, http.StatusBadRequest, map[string]any{
+		"type":    "invalid_request_error",
+		"code":    "model_not_found",
+		"message": fmt.Sprintf("The '%s' model is not available on any account in this proxy.", model),
+	})
+}
+
 func writeError(w http.ResponseWriter, status int, errorType, message string) {
+	writeErrorBody(w, status, map[string]any{"type": errorType, "message": message})
+}
+
+func writeErrorBody(w http.ResponseWriter, status int, body map[string]any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]any{
-			"type":    errorType,
-			"message": message,
-		},
-	})
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": body})
 }

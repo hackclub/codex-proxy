@@ -95,8 +95,8 @@ func (m *Manager) Donate(ctx context.Context, label, refreshToken, accountID str
 	return m.store.UpsertToken(ctx, token)
 }
 
-func (m *Manager) Borrow(ctx context.Context) (db.Token, error) {
-	token, err := m.store.SelectToken(ctx)
+func (m *Manager) Borrow(ctx context.Context, model string) (db.Token, error) {
+	token, err := m.store.SelectToken(ctx, model)
 	if err != nil {
 		return db.Token{}, err
 	}
@@ -167,6 +167,13 @@ func (m *Manager) ReportAuthFailure(ctx context.Context, tokenID, message string
 	if tokenID != "" {
 		_ = m.store.RecordTokenFailure(ctx, tokenID, message, m.failureThreshold)
 	}
+}
+
+func (m *Manager) ReportUnsupportedModel(ctx context.Context, tokenID, model string) error {
+	if tokenID == "" || model == "" {
+		return nil
+	}
+	return m.store.MarkModelUnsupported(ctx, tokenID, model)
 }
 
 func (m *Manager) ReportUsage(ctx context.Context, tokenID string, status int, headers http.Header) error {
